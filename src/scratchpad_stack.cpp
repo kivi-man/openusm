@@ -75,7 +75,10 @@ void scratchpad_stack::initialize()
     TRACE("scratchpad_stack::initialize");
 
     if constexpr (1) {
-        auto status = stk().allocate(16384u, 16, 16);
+        // Native size is 16 KB. build_render_data_ents carves 4096 * 28 + 4
+        // bytes from here per frame (see render_data_ents_patch), so 16 KB
+        // is far too small; 512 KB leaves room for every other user.
+        auto status = stk().allocate(512u * 1024u, 16, 16);
         assert(status);
     } else {
         CDECL_CALL(0x00538D10);

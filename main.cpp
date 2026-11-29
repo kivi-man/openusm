@@ -3838,160 +3838,195 @@ void render_current_debug_menu() {
 }
 
 // -----------------------------------------------------------------------
-// Heap crash guard – fixes recurring 0xC0000005 crashes in ntdll RtlFreeHeap
-// caused by the game calling free() / delete with corrupt or invalid pointers.
-// Any access violation during free/delete is caught by the Vectored Exception
-// Handler, the caller registers are restored, and the call returns safely.
+// Heap free guard – validates a block BEFORE handing it to MSVCR71's
+// free / operator delete / _aligned_free, and skips (leaks) blocks that do
+// not belong to the CRT heap instead of letting RtlFreeHeap corrupt it.
+//
+// Design notes:
+//  * No exception-based recovery: an AV inside RtlFreeHeap happens while the
+//    heap lock is held, so unwinding out of it would deadlock other threads.
+//  * No shared mutable state per call (only an atomic counter), so it is
+//    safe to call from any thread concurrently.
+//  * Each import is routed to its own real implementation; _aligned_free in
+//    particular must NOT be routed to plain free().
+//  * Only works when MSVCR71 uses the system heap directly (no SBH); install
+//    is refused otherwise because HeapValidate would reject SBH blocks.
 // -----------------------------------------------------------------------
-extern "C" {
-    void (__cdecl *s_real_msvcr71_free)(void *) = nullptr;
-    volatile int s_in_free_guard = 0;
-    volatile DWORD s_free_guard_thread = 0;
-    void * volatile s_current_free_ptr = nullptr;
+namespace heap_guard {
 
-    DWORD s_safe_esp = 0;
-    DWORD s_safe_ebp = 0;
-    DWORD s_safe_ebx = 0;
-    DWORD s_safe_esi = 0;
-    DWORD s_safe_edi = 0;
+using free_fn_t = void(__cdecl *)(void *);
 
-    void safe_free_recovery() {
-        sp_log("[HeapGuard] VEH caught & prevented heap crash on free(%p). Skipping corrupted block.", s_current_free_ptr);
-    }
+static free_fn_t s_real_free = nullptr;
+static free_fn_t s_real_delete = nullptr;
+static free_fn_t s_real_delete_arr = nullptr;
+static free_fn_t s_real_aligned_free = nullptr;
+static HANDLE s_crt_heap = nullptr;
+static volatile LONG s_skipped = 0;
 
-    LONG WINAPI safe_free_veh_handler(PEXCEPTION_POINTERS pExc) {
-        if (s_in_free_guard &&
-            GetCurrentThreadId() == s_free_guard_thread &&
-            (pExc->ExceptionRecord->ExceptionCode == STATUS_ACCESS_VIOLATION ||
-             pExc->ExceptionRecord->ExceptionCode == 0xC0000374u /* STATUS_HEAP_CORRUPTION */))
-        {
-            sp_log("[HeapGuard] VEH intercepted crash 0x%08X in free(%p) at EIP=0x%08X (accessing 0x%08X)! Recovering...",
-                   (unsigned)pExc->ExceptionRecord->ExceptionCode,
-                   s_current_free_ptr,
-                   (unsigned)pExc->ContextRecord->Eip,
-                   (unsigned)(pExc->ExceptionRecord->NumberParameters > 1 ? pExc->ExceptionRecord->ExceptionInformation[1] : 0));
-
-            s_in_free_guard = 0;
-
-            pExc->ContextRecord->Eip = (DWORD)(uintptr_t)safe_free_recovery;
-            pExc->ContextRecord->Esp = s_safe_esp;
-            pExc->ContextRecord->Ebp = s_safe_ebp;
-            pExc->ContextRecord->Ebx = s_safe_ebx;
-            pExc->ContextRecord->Esi = s_safe_esi;
-            pExc->ContextRecord->Edi = s_safe_edi;
-
-            return EXCEPTION_CONTINUE_EXECUTION;
-        }
-        return EXCEPTION_CONTINUE_SEARCH;
-    }
-
-    __attribute__((naked, used)) void safe_free_guard(void *ptr) {
-        __asm__ volatile (
-            "mov eax, [esp+4]\n\t"
-            "test eax, eax\n\t"
-            "jz 1f\n\t"
-            "cmp eax, 0x10000\n\t"
-            "jb 1f\n\t"
-
-            "mov [_s_current_free_ptr], eax\n\t"
-            "mov edx, esp\n\t"
-            "mov [_s_safe_esp], edx\n\t"
-            "mov [_s_safe_ebp], ebp\n\t"
-            "mov [_s_safe_ebx], ebx\n\t"
-            "mov [_s_safe_esi], esi\n\t"
-            "mov [_s_safe_edi], edi\n\t"
-
-            "mov edx, fs:[0x24]\n\t"
-            "mov [_s_free_guard_thread], edx\n\t"
-            "mov dword ptr [_s_in_free_guard], 1\n\t"
-
-            "push eax\n\t"
-            "mov eax, [_s_real_msvcr71_free]\n\t"
-            "test eax, eax\n\t"
-            "jz 2f\n\t"
-            "call eax\n\t"
-        "2:\n\t"
-            "add esp, 4\n\t"
-            "mov dword ptr [_s_in_free_guard], 0\n\t"
-        "1:\n\t"
-            "ret\n\t"
-            :
-            :
-            : "memory"
-        );
-    }
-
-
+static bool is_readable(const void *p, size_t n)
+{
+    MEMORY_BASIC_INFORMATION mbi;
+    if (!VirtualQuery(p, &mbi, sizeof(mbi))) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    if (mbi.Protect & (PAGE_NOACCESS | PAGE_GUARD)) return false;
+    auto end = (uintptr_t)mbi.BaseAddress + mbi.RegionSize;
+    return (uintptr_t)p + n <= end;
 }
 
-static void install_heap_crash_guard() {
+// HeapValidate with an lpMem argument checks only that block and returns
+// FALSE (rather than faulting) for pointers that are not a live block of
+// the given heap.
+static bool is_valid_crt_block(void *p)
+{
+    auto u = (uintptr_t)p;
+    if (u < 0x10000 || (u & 7) != 0) return false; // x86 heap blocks are 8-aligned
+    return HeapValidate(s_crt_heap, 0, p) != FALSE;
+}
+
+static void report_skip(const char *fn, void *p, void *caller)
+{
+    LONG n = InterlockedIncrement(&s_skipped);
+    // Rate-limit: first 32 hits, then every 1024th.
+    if (n <= 32 || (n & 1023) == 0) {
+        sp_log("[HeapGuard] Skipped invalid %s(%p) from caller %p (total skipped: %ld)",
+               fn, p, caller, n);
+    }
+}
+
+static void __cdecl guarded_free(void *p)
+{
+    if (!p) return;
+    if (!is_valid_crt_block(p)) { report_skip("free", p, __builtin_return_address(0)); return; }
+    s_real_free(p);
+}
+
+static void __cdecl guarded_delete(void *p)
+{
+    if (!p) return;
+    if (!is_valid_crt_block(p)) { report_skip("operator delete", p, __builtin_return_address(0)); return; }
+    s_real_delete(p);
+}
+
+static void __cdecl guarded_delete_arr(void *p)
+{
+    if (!p) return;
+    if (!is_valid_crt_block(p)) { report_skip("operator delete[]", p, __builtin_return_address(0)); return; }
+    s_real_delete_arr(p);
+}
+
+static void __cdecl guarded_aligned_free(void *p)
+{
+    if (!p) return;
+    // MSVCR71 _aligned_malloc stores the original malloc() pointer in the
+    // pointer-sized slot just below the (pointer-aligned) user address.
+    auto slot = (void **)(((uintptr_t)p & ~(uintptr_t)(sizeof(void *) - 1)) - sizeof(void *));
+    if (!is_readable(slot, sizeof(void *)) || !is_valid_crt_block(*slot)) {
+        report_skip("_aligned_free", p, __builtin_return_address(0));
+        return;
+    }
+    s_real_aligned_free(p);
+}
+
+// Finds the Win32 heap MSVCR71's malloc() allocates from.
+static HANDLE find_crt_heap(void *(__cdecl *crt_malloc)(size_t))
+{
+    void *probe = crt_malloc(16);
+    if (!probe) return nullptr;
+
+    HANDLE found = nullptr;
+    HANDLE heaps[256];
+    DWORD count = GetProcessHeaps(256, heaps);
+    for (DWORD i = 0; i < count && i < 256; ++i) {
+        if (HeapValidate(heaps[i], 0, probe)) { found = heaps[i]; break; }
+    }
+    s_real_free(probe);
+    return found;
+}
+
+} // namespace heap_guard
+
+static void install_heap_crash_guard()
+{
+    using namespace heap_guard;
+
     HMODULE msvcr = GetModuleHandleA("MSVCR71.dll");
     if (!msvcr) {
         sp_log("[HeapGuard] MSVCR71.dll not loaded – skip");
         return;
     }
 
-    s_real_msvcr71_free = (decltype(s_real_msvcr71_free))GetProcAddress(msvcr, "free");
-    void *real_delete = (void *)GetProcAddress(msvcr, "??3@YAXPAX@Z");
-    void *real_aligned_free = (void *)GetProcAddress(msvcr, "_aligned_free");
+    s_real_free         = (free_fn_t)GetProcAddress(msvcr, "free");
+    s_real_delete       = (free_fn_t)GetProcAddress(msvcr, "??3@YAXPAX@Z");
+    s_real_delete_arr   = (free_fn_t)GetProcAddress(msvcr, "??_V@YAXPAX@Z");
+    s_real_aligned_free = (free_fn_t)GetProcAddress(msvcr, "_aligned_free");
+    auto crt_malloc     = (void *(__cdecl *)(size_t))GetProcAddress(msvcr, "malloc");
 
-    if (!s_real_msvcr71_free) {
-        sp_log("[HeapGuard] free() not found in MSVCR71.dll – skip");
+    if (!s_real_free || !crt_malloc) {
+        sp_log("[HeapGuard] free/malloc not found in MSVCR71.dll – skip");
         return;
     }
 
-    // Register top-priority VEH to catch and recover from corrupt heap chunk crashes
-    AddVectoredExceptionHandler(1, safe_free_veh_handler);
-    sp_log("[HeapGuard] Registered VEH exception handler");
-
-    // Walk the IAT of USM.exe to find all thunks that resolve to free, delete, or aligned_free
-    HMODULE usm = GetModuleHandleA("USM.exe");
-    if (!usm) return;
-
-    auto *dos  = (IMAGE_DOS_HEADER *)usm;
-    auto *nt   = (IMAGE_NT_HEADERS *)((uint8_t *)usm + dos->e_lfanew);
-    auto &idir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
-    auto *desc = (IMAGE_IMPORT_DESCRIPTOR *)((uint8_t *)usm + idir.VirtualAddress);
-
-    int patched = 0;
-    for (; desc->Name; ++desc) {
-        const char *dll = (const char *)((uint8_t *)usm + desc->Name);
-        if (_stricmp(dll, "MSVCR71.dll") != 0) continue;
-
-        auto *thunk = (IMAGE_THUNK_DATA *)((uint8_t *)usm + desc->FirstThunk);
-        for (; thunk->u1.Function; ++thunk) {
-            void *target = (void *)(uintptr_t)thunk->u1.Function;
-            if (target == (void *)s_real_msvcr71_free ||
-                target == real_delete ||
-                target == real_aligned_free)
-            {
-                DWORD old;
-                VirtualProtect(&thunk->u1.Function, sizeof(DWORD), PAGE_READWRITE, &old);
-                thunk->u1.Function = (DWORD)(uintptr_t)safe_free_guard;
-                VirtualProtect(&thunk->u1.Function, sizeof(DWORD), old, &old);
-                ++patched;
-                sp_log("[HeapGuard] Patched IAT thunk at %p (target %p) → safe_free_guard",
-                       &thunk->u1.Function, target);
-            }
+    // With the small-block heap active, small blocks live inside SBH regions
+    // and HeapValidate would reject them – every small free would be leaked.
+    if (auto get_sbh = (size_t(__cdecl *)())GetProcAddress(msvcr, "_get_sbh_threshold")) {
+        if (size_t t = get_sbh()) {
+            sp_log("[HeapGuard] MSVCR71 small-block heap active (threshold %u) – skip", (unsigned)t);
+            return;
         }
     }
 
-    // Unconditionally patch known IAT slots in USM.exe:
-    // 0x0086F2D4: ??3@YAXPAX@Z (operator delete - used by std::list::clear at 0x00504BA3)
-    // 0x0086F35C: free
-    // 0x0086F328: _aligned_free
-    static const DWORD s_known_slots[] = { 0x0086F2D4u, 0x0086F35Cu, 0x0086F328u, 0u };
-    for (int k = 0; s_known_slots[k]; ++k) {
-        DWORD *slot = (DWORD *)s_known_slots[k];
-        DWORD old;
-        VirtualProtect(slot, sizeof(DWORD), PAGE_READWRITE, &old);
-        *slot = (DWORD)(uintptr_t)safe_free_guard;
-        VirtualProtect(slot, sizeof(DWORD), old, &old);
-        ++patched;
-        sp_log("[HeapGuard] Patched known slot 0x%08X → safe_free_guard", s_known_slots[k]);
+    s_crt_heap = find_crt_heap(crt_malloc);
+    if (!s_crt_heap) {
+        sp_log("[HeapGuard] Could not identify MSVCR71 heap – skip");
+        return;
     }
 
-    sp_log("[HeapGuard] IAT patch complete: %d thunk(s) redirected with VEH recovery", patched);
+    HMODULE usm = GetModuleHandleA(nullptr);
+    auto *base = (uint8_t *)usm;
+    auto *dos  = (IMAGE_DOS_HEADER *)base;
+    auto *nt   = (IMAGE_NT_HEADERS *)(base + dos->e_lfanew);
+    auto &idir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
+    if (!idir.VirtualAddress) return;
+
+    struct route_t { const char *name; free_fn_t real; void *hook; };
+    const route_t routes[] = {
+        { "free",           s_real_free,         (void *)guarded_free },
+        { "??3@YAXPAX@Z",   s_real_delete,       (void *)guarded_delete },
+        { "??_V@YAXPAX@Z",  s_real_delete_arr,   (void *)guarded_delete_arr },
+        { "_aligned_free",  s_real_aligned_free, (void *)guarded_aligned_free },
+    };
+
+    int patched = 0;
+    for (auto *desc = (IMAGE_IMPORT_DESCRIPTOR *)(base + idir.VirtualAddress); desc->Name; ++desc) {
+        if (_stricmp((const char *)(base + desc->Name), "MSVCR71.dll") != 0) continue;
+
+        auto *iat = (IMAGE_THUNK_DATA *)(base + desc->FirstThunk);
+        auto *int_ = desc->OriginalFirstThunk
+                         ? (IMAGE_THUNK_DATA *)(base + desc->OriginalFirstThunk)
+                         : nullptr;
+
+        for (; iat->u1.Function; ++iat, int_ = int_ ? int_ + 1 : nullptr) {
+            const route_t *match = nullptr;
+            for (const auto &r : routes) {
+                if (!r.real) continue;
+                bool by_name = int_ && !IMAGE_SNAP_BY_ORDINAL(int_->u1.Ordinal) &&
+                    strcmp((const char *)((IMAGE_IMPORT_BY_NAME *)(base + int_->u1.AddressOfData))->Name,
+                           r.name) == 0;
+                bool by_addr = (void *)(uintptr_t)iat->u1.Function == (void *)r.real;
+                if (by_name || by_addr) { match = &r; break; }
+            }
+            if (!match) continue;
+
+            DWORD old;
+            VirtualProtect(&iat->u1.Function, sizeof(DWORD), PAGE_READWRITE, &old);
+            iat->u1.Function = (DWORD)(uintptr_t)match->hook;
+            VirtualProtect(&iat->u1.Function, sizeof(DWORD), old, &old);
+            ++patched;
+            sp_log("[HeapGuard] Patched IAT slot %p (%s) -> guard", &iat->u1.Function, match->name);
+        }
+    }
+
+    sp_log("[HeapGuard] Installed: %d import(s) guarded, CRT heap %p", patched, s_crt_heap);
 }
 
 
