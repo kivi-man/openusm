@@ -59,7 +59,9 @@ struct traversed_entity {
     entity_base_vhandle m_handle;
     int field_4;
 };
-static Var<fixed_vector<traversed_entity, 750> *> traversed_entities_last_frame {0x0095C7B4};
+// Must match render_data_ents_patch(): buffers hold 4096 entries, count at +0x8000.
+static constexpr uint32_t RENDER_DATA_ENTS_CAPACITY = 4096u;
+static Var<fixed_vector<traversed_entity, RENDER_DATA_ENTS_CAPACITY> *> traversed_entities_last_frame {0x0095C7B4};
 
 wds_render_manager::wds_render_manager() {
     this->field_30.sub_56FCB0();
@@ -454,8 +456,8 @@ void wds_render_manager_patch()
 __attribute__((naked)) static void safe_render_section_insert_asm()
 {
     __asm__ __volatile__(
-        ".byte 0x8B, 0xB8, 0xC0, 0x2B, 0x00, 0x00\n" // mov edi, [eax + 0x2bc0]
-        ".byte 0x81, 0xFF, 0x86, 0x01, 0x00, 0x00\n" // cmp edi, 390 (0x186)
+        ".byte 0x8B, 0xB8, 0x00, 0xC0, 0x01, 0x00\n" // mov edi, [eax + 0x1C000]   (record count)
+        ".byte 0x81, 0xFF, 0x00, 0x10, 0x00, 0x00\n" // cmp edi, 4096
         ".byte 0x7D, 0x09\n"                         // jge skip
         ".byte 0x6B, 0xFF, 0x1C\n"                   // imul edi, edi, 0x1c
         ".byte 0x68, 0x05, 0x79, 0x54, 0x00\n"       // push 0x00547905
@@ -464,6 +466,61 @@ __attribute__((naked)) static void safe_render_section_insert_asm()
         ".byte 0x68, 0x42, 0x79, 0x54, 0x00\n"       // push 0x00547942
         ".byte 0xC3\n"                               // ret (jmp 0x00547942)
     );
+}
+
+// Replaces 0x005309B8..0x005309DA (update_camera_teleport visitor): appends an
+// entity to traversed_entities_this_frame WITHOUT the native's missing bounds
+// check. Leaves eax = &count, ecx = 0 like the original sequence.
+__attribute__((naked)) static void safe_teleport_ent_insert_asm()
+{
+    __asm__ __volatile__(
+        ".byte 0x8B, 0x15, 0xB8, 0xC7, 0x95, 0x00\n" // mov edx, [0x0095C7B8]
+        ".byte 0x8B, 0x9A, 0x00, 0x80, 0x00, 0x00\n" // mov ebx, [edx + 0x8000]
+        ".byte 0x8D, 0x82, 0x00, 0x80, 0x00, 0x00\n" // lea eax, [edx + 0x8000]
+        ".byte 0x33, 0xC9\n"                         // xor ecx, ecx
+        ".byte 0x81, 0xFB, 0x00, 0x10, 0x00, 0x00\n" // cmp ebx, 4096
+        ".byte 0x73, 0x09\n"                         // jae skip
+        ".byte 0x89, 0x34, 0xDA\n"                   // mov [edx + ebx*8], esi
+        ".byte 0x89, 0x4C, 0xDA, 0x04\n"             // mov [edx + ebx*8 + 4], ecx
+        ".byte 0xFF, 0x00\n"                         // inc dword ptr [eax]
+        // skip:
+        ".byte 0x68, 0xDB, 0x09, 0x53, 0x00\n"       // push 0x005309DB
+        ".byte 0xC3\n"                               // ret
+    );
+}
+
+// Replaces 0x00562A32..0x00562A53: same append with a bounds check.
+__attribute__((naked)) static void safe_secondary_ent_insert_asm()
+{
+    __asm__ __volatile__(
+        ".byte 0x8B, 0x35, 0xB8, 0xC7, 0x95, 0x00\n" // mov esi, [0x0095C7B8]
+        ".byte 0x8B, 0x49, 0x04\n"                   // mov ecx, [ecx + 4]
+        ".byte 0x8D, 0x86, 0x00, 0x80, 0x00, 0x00\n" // lea eax, [esi + 0x8000]
+        ".byte 0x57\n"                               // push edi
+        ".byte 0x8B, 0x38\n"                         // mov edi, [eax]
+        ".byte 0x81, 0xFF, 0x00, 0x10, 0x00, 0x00\n" // cmp edi, 4096
+        ".byte 0x73, 0x09\n"                         // jae skip
+        ".byte 0x89, 0x14, 0xFE\n"                   // mov [esi + edi*8], edx
+        ".byte 0x89, 0x4C, 0xFE, 0x04\n"             // mov [esi + edi*8 + 4], ecx
+        ".byte 0xFF, 0x00\n"                         // inc dword ptr [eax]
+        // skip:
+        ".byte 0x5F\n"                               // pop edi
+        ".byte 0x68, 0x54, 0x2A, 0x56, 0x00\n"       // push 0x00562A54
+        ".byte 0xC3\n"                               // ret
+    );
+}
+
+// Writes `jmp target` at addr and NOP-fills the rest of [addr, addr+len).
+static void write_jmp_patch(uint32_t addr, void *target, uint32_t len)
+{
+    DWORD old;
+    VirtualProtect((void *)addr, len, PAGE_EXECUTE_READWRITE, &old);
+    auto *p = (uint8_t *)addr;
+    p[0] = 0xE9;
+    *(uint32_t *)(p + 1) = (uint32_t)(uintptr_t)target - addr - 5;
+    for (uint32_t i = 5; i < len; ++i) p[i] = 0x90;
+    VirtualProtect((void *)addr, len, old, &old);
+    FlushInstructionCache(GetCurrentProcess(), (void *)addr, len);
 }
 
 void render_data_ents_patch() {
@@ -523,23 +580,42 @@ void render_data_ents_patch() {
     // 9. Frame-end reset: mov dword ptr [ecx + 0x8000], 0
     patch_u32(0x005479B1, 0x8000);
 
-    // 10. Secondary entity insertion points: +0x8000
-    patch_u32(0x005309C0, 0x8000);
-    patch_u32(0x005309C6, 0x8000);
-    patch_u32(0x00562A3D, 0x8000);
+    // 10. Secondary entity insertion points (no bounds check in native code):
+    //     replaced with bounds-checked caves so the buffer can never overflow
+    //     into the neighbouring heap block.
+    write_jmp_patch(0x005309B8, (void *)safe_teleport_ent_insert_asm, 0x005309DB - 0x005309B8);
+    write_jmp_patch(0x00562A32, (void *)safe_secondary_ent_insert_asm, 0x00562A54 - 0x00562A32);
 
-    // 11. Guard against buffer overflow at 0x0054793A (0x2BC0 buffer = 400 entries max)
-    // When zooming out or opening map at high draw distances, capping at 390 prevents 0x81AA1978 crash!
-    {
-        DWORD oldProtect;
-        VirtualProtect((void *)0x005478FC, 9, PAGE_EXECUTE_READWRITE, &oldProtect);
-        SET_JUMP(0x005478FC, safe_render_section_insert_asm);
-        *(uint8_t *)0x00547901 = 0x90;
-        *(uint8_t *)0x00547902 = 0x90;
-        *(uint8_t *)0x00547903 = 0x90;
-        *(uint8_t *)0x00547904 = 0x90;
-        VirtualProtect((void *)0x005478FC, 9, oldProtect, &oldProtect);
-    }
+    // 10b. update_camera_teleport (0x00530760) resets traversed_entities_last_frame
+    //      count with `mov dword ptr [eax + 0x1770], 0` – missed before, which
+    //      zeroed entry #750's handle instead and left a stale count.
+    patch_u32(0x005308B5, 0x8000);
+
+    // 10c. Last-frame merge search in build_render_data_ents still stopped at
+    //      750 (`cmp edx, 0x2EE` at 0x00547662), losing "rendered last frame"
+    //      state for every entity after #750.
+    patch_u32(0x00547664, 0x1000);
+
+    // 11. Per-entity render records (28 bytes each) carved from the scratchpad
+    //     stack in build_render_data_ents. Native size was 400 records
+    //     (0x2BC0 + 4 bytes), far fewer than the 4096 entities above, so every
+    //     entity past #400 was silently dropped. Grow to 4096 records.
+    //     Count lives right after the array: +0x1C000 instead of +0x2BC0.
+    //     The records are carved from the scratchpad stack WITHOUT a bounds
+    //     check, so the scratchpad MUST be enlarged together with this patch.
+    //     Patch the native initializer (0x00538D10) directly: the C++
+    //     scratchpad_stack_patch() redirect is not guaranteed to be installed.
+    constexpr uint32_t SCRATCHPAD_BYTES = 512u * 1024u;
+    patch_u32(0x00538D39, SCRATCHPAD_BYTES);                       // push 0x4000 -> _aligned_malloc size
+    patch_u32(0x00538D57, SCRATCHPAD_BYTES);                       // mov [stk.segment_size_bytes], 0x4000
+
+    constexpr uint32_t RECORDS_BYTES = 4096u * 0x1C;               // 0x1C000
+    patch_u32(0x00547588, RECORDS_BYTES + 4 + 3);                  // add ecx, size+3 (aligned below)
+    patch_u32(0x005475A7, RECORDS_BYTES);                          // mov [ebx + count], 0
+    patch_u32(0x0054793E, RECORDS_BYTES);                          // inc [eax + count]
+    patch_u32(0x00547968, RECORDS_BYTES);                          // mov ecx, [ebx + count]
+    patch_u32(0x00547985, RECORDS_BYTES);                          // mov eax, [ebx + count]
+    write_jmp_patch(0x005478FC, (void *)safe_render_section_insert_asm, 0x00547905 - 0x005478FC);
 }
 
 

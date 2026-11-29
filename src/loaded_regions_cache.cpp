@@ -18,6 +18,59 @@ namespace loaded_regions_cache {
 
 VALIDATE_SIZE(region, 0x1C);
 
+// entity::add_me_to_region (0x004F5371) can hold 2 fixed + 7 extended regions,
+// so queries must never return more than 8.
+static constexpr uint32_t MAX_REGIONS_PER_QUERY = 8;
+
+// Squared distance from a point to a region's AABB (0 when inside).
+static float region_dist_sq(::region *reg, float px, float py, float pz)
+{
+    vector3d mn, mx;
+    THISCALL(0x0052E770, reg, &mn, &mx);
+    float dx = std::max({mn.x - px, 0.0f, px - mx.x});
+    float dy = std::max({mn.y - py, 0.0f, py - mx.y});
+    float dz = std::max({mn.z - pz, 0.0f, pz - mx.z});
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// Collects up to MAX_REGIONS_PER_QUERY unique regions, keeping the NEAREST
+// ones to the query point when more overlap (previously the first 8 in
+// terrain index order were kept, which could drop the regions an entity is
+// actually in once 24 regions are loaded). Leading `pinned` entries (the
+// hero's own region) are never evicted.
+struct nearest_region_collector {
+    fixed_vector<::region *, 15> *out;
+    float px, py, pz;
+    float dist[MAX_REGIONS_PER_QUERY] {};
+    uint32_t pinned = 0;
+
+    void add(::region *reg, bool pin = false)
+    {
+        for (uint32_t j = 0; j < out->m_size; ++j) {
+            if (out->m_data[j] == reg) return;
+        }
+
+        float d = region_dist_sq(reg, px, py, pz);
+
+        if (out->m_size < MAX_REGIONS_PER_QUERY) {
+            dist[out->m_size] = d;
+            out->push_back(reg);
+            if (pin && pinned == out->m_size - 1) ++pinned;
+            return;
+        }
+
+        uint32_t worst = MAX_REGIONS_PER_QUERY;
+        float worst_d = d;
+        for (uint32_t j = pinned; j < out->m_size; ++j) {
+            if (dist[j] > worst_d) { worst_d = dist[j]; worst = j; }
+        }
+        if (worst < MAX_REGIONS_PER_QUERY) {
+            out->m_data[worst] = reg;
+            dist[worst] = d;
+        }
+    }
+};
+
 void __cdecl custom_get_regions_intersecting_sphere(const vector4d *sphere, fixed_vector<::region *, 15> *output_array)
 {
     if (output_array == nullptr) {
@@ -43,17 +96,9 @@ void __cdecl custom_get_regions_intersecting_sphere(const vector4d *sphere, fixe
         r = 0.0f;
     }
 
-    auto add_region_unique = [&](::region *reg) {
-        for (uint32_t j = 0; j < output_array->m_size; ++j) {
-            if (output_array->m_data[j] == reg) {
-                return;
-            }
-        }
-        // Cap at 8 slots: Beenox entity class only holds 2 fixed + 7 extended = 9 regions total!
-        // Returning <= 8 guarantees entity::add_me_to_region (0x004F5371) never overflows.
-        if (output_array->m_size < 8) {
-            output_array->push_back(reg);
-        }
+    nearest_region_collector collector {output_array, cx, cy, cz};
+    auto add_region_unique = [&](::region *reg, bool pin = false) {
+        collector.add(reg, pin);
     };
 
     // Hero Priority: If the query is for or near Spider-Man, find his active region
@@ -102,7 +147,7 @@ void __cdecl custom_get_regions_intersecting_sphere(const vector4d *sphere, fixe
                 }
             }
             if (hero_reg != nullptr) {
-                add_region_unique(hero_reg);
+                add_region_unique(hero_reg, true); // pinned: never evicted
             }
         }
     }
@@ -237,16 +282,43 @@ void __cdecl custom_get_regions_intersecting_box(const vector3d *p1,
     float q_max_y = std::max(p1->y, p2->y) + pad_y;
     float q_max_z = std::max(p1->z, p2->z) + pad_z;
 
-    auto add_region_unique = [&](::region *reg) {
-        for (uint32_t j = 0; j < output_array->m_size; ++j) {
-            if (output_array->m_data[j] == reg) {
-                return;
-            }
-        }
-        if (output_array->m_size < 8) {
-            output_array->push_back(reg);
-        }
+    nearest_region_collector collector {output_array,
+                                        (q_min_x + q_max_x) * 0.5f,
+                                        (q_min_y + q_max_y) * 0.5f,
+                                        (q_min_z + q_max_z) * 0.5f};
+    auto add_region_unique = [&](::region *reg, bool pin = false) {
+        collector.add(reg, pin);
     };
+
+    // Pass 0: Hero priority. The hero's collision / action queries (swing
+    // rays, anchor searches) are long boxes whose centre can be far from the
+    // hero; distance sorting must never evict the region the hero stands in,
+    // or the hero loses its collision area and freezes. Pin it first when it
+    // overlaps the query.
+    if (entity *hero = g_world_ptr->get_hero_ptr(0); hero != nullptr) {
+        vector3d hpos = hero->get_abs_position();
+        for (int i = 0; i < trn->total_regions; ++i) {
+            ::region *reg = trn->regions[i];
+            if (reg == nullptr || !reg->is_loaded() || *(void **)((char *)reg + 0x64) == nullptr) {
+                continue;
+            }
+
+            vector3d mn, mx;
+            THISCALL(0x0052E770, reg, &mn, &mx);
+            bool contains_hero = hpos.x >= mn.x && hpos.x <= mx.x &&
+                                 hpos.y >= mn.y && hpos.y <= mx.y &&
+                                 hpos.z >= mn.z && hpos.z <= mx.z;
+            if (!contains_hero) continue;
+
+            if (q_max_x >= mn.x && q_min_x <= mx.x &&
+                q_max_y >= mn.y && q_min_y <= mx.y &&
+                q_max_z >= mn.z && q_min_z <= mx.z)
+            {
+                add_region_unique(reg, true);
+            }
+            break;
+        }
+    }
 
     // Pass 1: 3D AABB overlap check across all loaded regions
     for (int i = 0; i < trn->total_regions; ++i) {
@@ -294,7 +366,9 @@ void __cdecl custom_get_regions_intersecting_box(const vector3d *p1,
         }
     }
 
-    // Pass 3: Fallback to horizontally closest loaded region
+    // Pass 3: Fallback to horizontally closest loaded region. Must stay
+    // unconditional: the hero's collision / action queries rely on always
+    // getting a region back, otherwise the hero freezes in place.
     if (output_array->m_size == 0) {
         float mid_qx = (q_min_x + q_max_x) * 0.5f;
         float mid_qz = (q_min_z + q_max_z) * 0.5f;
